@@ -1,0 +1,92 @@
+@import "tailwindcss";
+
+@theme {
+  /* KSG Institutional Dark Green (Primary) */
+  --color-ksg-green-50: #eff8f3;
+  --color-ksg-green-100: #d9efe3;
+  --color-ksg-green-200: #b5dfc8;
+  --color-ksg-green-300: #85c7a5;
+  --color-ksg-green-400: #52a97e;
+  --color-ksg-green-500: #2e8b5d;
+  --color-ksg-green-600: #1f6f48;
+  --color-ksg-green-700: #165939;
+  --color-ksg-green-800: #0f4c2e;
+  --color-ksg-green-900: #0b3a22;
+  --color-ksg-green-950: #062214;
+
+  /* Cream Subtle Background Sections */
+  --color-cream-50: #fbf9f4;
+  --color-cream-100: #f5f0e4;
+  --color-cream-200: #ebe2cd;
+  --color-cream-300: #ddd0b1;
+
+  /* Prestige Gold (Certificate Design Accents) */
+  --color-ksg-gold-50: #fcf8eb;
+  --color-ksg-gold-100: #f7ecc9;
+  --color-ksg-gold-200: #eed78e;
+  --color-ksg-gold-300: #e3be53;
+  --color-ksg-gold-400: #d4a62f;
+  --color-ksg-gold-500: #c59b27;
+  --color-ksg-gold-600: #a47c1b;
+  --color-ksg-gold-700: #835f16;
+  --color-ksg-gold-800: #6b4c18;
+  --color-ksg-gold-900: #5a3f18;
+
+  /* Typography */
+  --font-sans: "Inter", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "EB Garamond", "Times New Roman", Georgia, serif;
+  --font-cert-display: "Cinzel", "EB Garamond", "Times New Roman", serif;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-cream-50);
+    color: #0f172a;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+  }
+}
+
+/* Custom subtle institutional scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #f5f0e4;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #b5dfc8;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #52a97e;
+}
+
+/* Designer canvas dot-grid backdrop */
+.designer-workspace-bg {
+  background-color: #ebe6da;
+  background-image: radial-gradient(#c6bfa8 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+/* Print optimization for certificate verification & previews */
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+  }
+}
