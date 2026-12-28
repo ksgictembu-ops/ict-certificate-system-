@@ -136,7 +136,7 @@ export function CertificatesPage() {
       const { data, count, error } = await query.range(from, to)
       if (error) throw error
 
-      setRecords((data || []) as CertificateRecord[])
+      setRecords((data || []) as unknown as CertificateRecord[])
       setTotalCount(count || 0)
     } catch (err) {
       toast.error('Failed to load certificates', err instanceof Error ? err.message : 'Query error')

@@ -37,12 +37,12 @@ export function warmCoreRoutesOnIdle(): void {
     prefetchRoute('/templates')
     prefetchRoute('/certificates')
   }
-  if ('requestIdleCallback' in window) {
-    ;(window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback(
-      warm,
-      { timeout: 2500 }
-    )
+  const win = globalThis as typeof globalThis & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+  }
+  if (typeof win.requestIdleCallback === 'function') {
+    win.requestIdleCallback(warm, { timeout: 2500 })
   } else {
-    window.setTimeout(warm, 1500)
+    globalThis.setTimeout(warm, 1500)
   }
 }
