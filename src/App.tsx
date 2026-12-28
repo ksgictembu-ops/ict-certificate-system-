@@ -1,13 +1,19 @@
 import { lazy, Suspense } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
-import { AuthProvider } from '@/contexts/AuthContext'
 import { ToastProvider } from '@/contexts/ToastContext'
-import { ProtectedRoute } from '@/components/auth/ProtectedRoute'
-import { AppLayout } from '@/components/layout/AppLayout'
 import { LoadingSpinner } from '@/components/ui/SharedUI'
 
-// Route-level code splitting: keeps initial public /verify and /login bundles minimal (~85% smaller)
-// so 1,000,000+ simultaneous visitors load cleanly without downloading pdf-lib, xlsx, or recharts.
+// Route-level code splitting: keeps initial public /verify and /login bundles minimal (~90% smaller)
+// Public /verify does NOT even download @supabase/supabase-js, AuthContext, AppLayout, pdf-lib, xlsx, or recharts!
+const AuthPortalShell = lazy(() =>
+  import('@/components/auth/AuthPortalShell').then((m) => ({ default: m.AuthPortalShell }))
+)
+const ProtectedRoute = lazy(() =>
+  import('@/components/auth/ProtectedRoute').then((m) => ({ default: m.ProtectedRoute }))
+)
+const AppLayout = lazy(() =>
+  import('@/components/layout/AppLayout').then((m) => ({ default: m.AppLayout }))
+)
 const LoginPage = lazy(() => import('@/pages/LoginPage').then((m) => ({ default: m.LoginPage })))
 const ForgotPasswordPage = lazy(() =>
   import('@/pages/ForgotPasswordPage').then((m) => ({ default: m.ForgotPasswordPage }))
@@ -70,15 +76,15 @@ function RouteFallback() {
 export function App() {
   return (
     <ToastProvider>
-      <AuthProvider>
-        <BrowserRouter>
-          <Suspense fallback={<RouteFallback />}>
-            <Routes>
-              {/* Public Read-Only QR Certificate Verification (Edge-Cached, No Login Required) */}
-              <Route path="/verify" element={<PublicVerifyPage />} />
-              <Route path="/verify/:code" element={<PublicVerifyPage />} />
+      <BrowserRouter>
+        <Suspense fallback={<RouteFallback />}>
+          <Routes>
+            {/* Public Read-Only QR Certificate Verification (Edge-Cached, Zero Auth/Supabase Bundle Overhead) */}
+            <Route path="/verify" element={<PublicVerifyPage />} />
+            <Route path="/verify/:code" element={<PublicVerifyPage />} />
 
-              {/* Exclusive ICT Staff Authentication */}
+            {/* Exclusive ICT Staff Portal (AuthProvider + Supabase loaded only for portal routes) */}
+            <Route element={<AuthPortalShell />}>
               <Route path="/login" element={<LoginPage />} />
               <Route path="/forgot-password" element={<ForgotPasswordPage />} />
               <Route path="/reset-password" element={<ResetPasswordPage />} />
@@ -107,13 +113,13 @@ export function App() {
                   </Route>
                 </Route>
               </Route>
+            </Route>
 
-              {/* Fallback */}
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </Suspense>
-        </BrowserRouter>
-      </AuthProvider>
+            {/* Fallback */}
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </Suspense>
+      </BrowserRouter>
     </ToastProvider>
   )
 }

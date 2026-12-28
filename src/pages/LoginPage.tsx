@@ -31,6 +31,15 @@ export function LoginPage() {
     }
   }, [loading, user, profile, navigate, from])
 
+  // Warm the authenticated shell & dashboard chunks while staff enter credentials so sign-in feels instant
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void import('@/components/layout/AppLayout')
+      void import('@/pages/DashboardPage')
+    }, 350)
+    return () => window.clearTimeout(timer)
+  }, [])
+
   useEffect(() => {
     let cancelled = false
     const loadBranding = async () => {

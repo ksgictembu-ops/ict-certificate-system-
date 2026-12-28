@@ -13,8 +13,7 @@ import {
   User,
   Lock,
 } from 'lucide-react'
-import { supabase, isSupabaseConfigured } from '@/lib/supabase'
-import { formatDateTime, formatDisplayDate } from '@/lib/utils'
+import { formatDateTime, formatDisplayDate } from '@/lib/dateFormat'
 import { isValidCertificateLookup } from '@/lib/security'
 import { KsgCrest } from '@/components/ui/SharedUI'
 import type { PublicBranding, PublicVerificationResult } from '@/types'
@@ -31,6 +30,8 @@ async function fetchPublicBrandingEdgeFirst(): Promise<Partial<PublicBranding> |
     // Fallback to direct Supabase RPC in local Vite dev
   }
 
+  // Lazy-import Supabase ONLY in fallback mode so production /verify never downloads vendor-supabase
+  const { supabase, isSupabaseConfigured } = await import('@/lib/supabase')
   if (!isSupabaseConfigured) return null
   const { data } = await supabase.rpc('get_public_branding')
   return data && typeof data === 'object' ? (data as Partial<PublicBranding>) : null
@@ -59,6 +60,7 @@ async function verifyCertificateEdgeFirst(code: string): Promise<PublicVerificat
     // Fallback to direct Supabase RPC in local Vite dev
   }
 
+  const { supabase, isSupabaseConfigured } = await import('@/lib/supabase')
   if (!isSupabaseConfigured) {
     throw new Error('Verification service is not configured yet.')
   }
