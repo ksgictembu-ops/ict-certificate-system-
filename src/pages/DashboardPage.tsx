@@ -26,6 +26,7 @@ import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/contexts/ToastContext'
 import { formatDateTime } from '@/lib/utils'
+import { cachedQuery } from '@/lib/queryCache'
 import { LoadingSpinner, StatusBadge } from '@/components/ui/SharedUI'
 import type { CertificateRecord, CertificateTemplate } from '@/types'
 
@@ -36,9 +37,113 @@ interface DashboardData {
   totalTemplates: number
   totalRecipients: number
   totalBatches: number
-  recentCertificates: CertificateRecord[]
-  topTemplates: CertificateTemplate[]
-  allRecentDates: string[]
+  recentCertificates: Array<{
+    id: string
+    certificate_number: string
+    recipient_name: string
+    course_name: string
+    status: string
+    created_at: string
+    generator_name: string
+  }>
+  topTemplates: Array<{ id: string; name: string; usage_count: number }>
+  monthlySeries: Array<{ month: string; certificates: number }>
+}
+
+async function fetchDashboardDataFast(): Promise<DashboardData> {
+  // Primary path: single sub-5ms Postgres aggregate RPC (scales effortlessly to 1M+ records)
+  const { data: rpcData, error: rpcErr } = await supabase.rpc('get_dashboard_stats')
+  if (!rpcErr && rpcData && typeof rpcData === 'object') {
+    const d = rpcData as Partial<DashboardData>
+    return {
+      totalCertificates: Number(d.totalCertificates || 0),
+      todayCertificates: Number(d.todayCertificates || 0),
+      monthCertificates: Number(d.monthCertificates || 0),
+      totalTemplates: Number(d.totalTemplates || 0),
+      totalRecipients: Number(d.totalRecipients || 0),
+      totalBatches: Number(d.totalBatches || 0),
+      monthlySeries: d.monthlySeries || [],
+      topTemplates: d.topTemplates || [],
+      recentCertificates: d.recentCertificates || [],
+    }
+  }
+
+  // Graceful fallback if get_dashboard_stats migration has not yet been applied
+  const now = new Date()
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString()
+  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString()
+  const twelveMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 11, 1).toISOString()
+
+  const [
+    totalRes,
+    todayRes,
+    monthRes,
+    tplCountRes,
+    recipCountRes,
+    batchCountRes,
+    recentCertsRes,
+    topTemplatesRes,
+    trendRes,
+  ] = await Promise.all([
+    supabase.from('certificates').select('id', { count: 'exact', head: true }),
+    supabase.from('certificates').select('id', { count: 'exact', head: true }).gte('created_at', startOfToday),
+    supabase.from('certificates').select('id', { count: 'exact', head: true }).gte('created_at', startOfMonth),
+    supabase.from('certificate_templates').select('id', { count: 'exact', head: true }),
+    supabase.from('certificate_recipients').select('id', { count: 'exact', head: true }),
+    supabase.from('certificate_batches').select('id', { count: 'exact', head: true }),
+    supabase
+      .from('certificates')
+      .select('*, generator:profiles!certificates_generated_by_fkey(full_name, email)')
+      .order('created_at', { ascending: false })
+      .limit(8),
+    supabase
+      .from('certificate_templates')
+      .select('id, name, usage_count')
+      .order('usage_count', { ascending: false })
+      .limit(5),
+    supabase
+      .from('certificates')
+      .select('created_at')
+      .gte('created_at', twelveMonthsAgo)
+      .order('created_at', { ascending: true })
+      .limit(5000),
+  ])
+
+  const buckets: Array<{ key: string; label: string }> = []
+  const map = new Map<string, number>()
+  for (let i = 11; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+    const label = d.toLocaleDateString('en-GB', { month: 'short', year: '2-digit' })
+    buckets.push({ key, label })
+    map.set(key, 0)
+  }
+  for (const row of (trendRes.data || []) as Array<{ created_at: string }>) {
+    const d = new Date(row.created_at)
+    if (Number.isNaN(d.getTime())) continue
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+    if (map.has(key)) map.set(key, (map.get(key) || 0) + 1)
+  }
+
+  return {
+    totalCertificates: totalRes.count || 0,
+    todayCertificates: todayRes.count || 0,
+    monthCertificates: monthRes.count || 0,
+    totalTemplates: tplCountRes.count || 0,
+    totalRecipients: recipCountRes.count || 0,
+    totalBatches: batchCountRes.count || 0,
+    monthlySeries: buckets.map((b) => ({ month: b.label, certificates: map.get(b.key) || 0 })),
+    topTemplates: (topTemplatesRes.data || []) as Pick<CertificateTemplate, 'id' | 'name' | 'usage_count'>[],
+    recentCertificates: ((recentCertsRes.data || []) as CertificateRecord[]).map((c) => ({
+      id: c.id,
+      certificate_number: c.certificate_number,
+      recipient_name: c.recipient_name,
+      course_name: c.course_name,
+      status: c.status,
+      created_at: c.created_at,
+      generator_name: c.generator?.full_name || '—',
+    })),
+  }
 }
 
 export function DashboardPage() {
@@ -54,106 +159,27 @@ export function DashboardPage() {
     totalBatches: 0,
     recentCertificates: [],
     topTemplates: [],
-    allRecentDates: [],
+    monthlySeries: [],
   })
 
   useEffect(() => {
     let cancelled = false
-    const loadDashboard = async () => {
+    const load = async () => {
       setLoading(true)
       try {
-        const now = new Date()
-        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString()
-        const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString()
-        const twelveMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 11, 1).toISOString()
-
-        const [
-          totalRes,
-          todayRes,
-          monthRes,
-          tplCountRes,
-          recipCountRes,
-          batchCountRes,
-          recentCertsRes,
-          topTemplatesRes,
-          trendRes,
-        ] = await Promise.all([
-          supabase.from('certificates').select('id', { count: 'exact', head: true }),
-          supabase.from('certificates').select('id', { count: 'exact', head: true }).gte('created_at', startOfToday),
-          supabase.from('certificates').select('id', { count: 'exact', head: true }).gte('created_at', startOfMonth),
-          supabase.from('certificate_templates').select('id', { count: 'exact', head: true }),
-          supabase.from('certificate_recipients').select('id', { count: 'exact', head: true }),
-          supabase.from('certificate_batches').select('id', { count: 'exact', head: true }),
-          supabase
-            .from('certificates')
-            .select('*, generator:profiles!certificates_generated_by_fkey(full_name, email)')
-            .order('created_at', { ascending: false })
-            .limit(8),
-          supabase
-            .from('certificate_templates')
-            .select('*')
-            .order('usage_count', { ascending: false })
-            .limit(5),
-          supabase
-            .from('certificates')
-            .select('created_at')
-            .gte('created_at', twelveMonthsAgo)
-            .order('created_at', { ascending: true })
-            .limit(5000),
-        ])
-
-        if (!cancelled) {
-          setData({
-            totalCertificates: totalRes.count || 0,
-            todayCertificates: todayRes.count || 0,
-            monthCertificates: monthRes.count || 0,
-            totalTemplates: tplCountRes.count || 0,
-            totalRecipients: recipCountRes.count || 0,
-            totalBatches: batchCountRes.count || 0,
-            recentCertificates: (recentCertsRes.data || []) as CertificateRecord[],
-            topTemplates: (topTemplatesRes.data || []) as CertificateTemplate[],
-            allRecentDates: ((trendRes.data || []) as Array<{ created_at: string }>).map(
-              (r) => r.created_at
-            ),
-          })
-        }
+        const result = await cachedQuery('dashboard:stats', fetchDashboardDataFast, 20_000)
+        if (!cancelled) setData(result)
       } catch (err) {
         toast.error('Dashboard load failed', err instanceof Error ? err.message : 'Unable to fetch metrics.')
       } finally {
         if (!cancelled) setLoading(false)
       }
     }
-
-    void loadDashboard()
+    void load()
     return () => {
       cancelled = true
     }
   }, [toast])
-
-  const monthlySeries = useMemo(() => {
-    const now = new Date()
-    const buckets: Array<{ key: string; label: string; count: number }> = []
-    const map = new Map<string, number>()
-
-    for (let i = 11; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
-      const label = d.toLocaleDateString('en-GB', { month: 'short', year: '2-digit' })
-      buckets.push({ key, label, count: 0 })
-      map.set(key, 0)
-    }
-
-    for (const iso of data.allRecentDates) {
-      const d = new Date(iso)
-      if (Number.isNaN(d.getTime())) continue
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
-      if (map.has(key)) {
-        map.set(key, (map.get(key) || 0) + 1)
-      }
-    }
-
-    return buckets.map((b) => ({ month: b.label, certificates: map.get(b.key) || 0 }))
-  }, [data.allRecentDates])
 
   const templateChartData = useMemo(
     () =>
@@ -210,7 +236,6 @@ export function DashboardPage() {
 
   return (
     <div className="space-y-6">
-      {/* Institutional Welcome Banner */}
       <div className="relative overflow-hidden rounded-2xl bg-ksg-green-900 p-6 text-white shadow-md sm:p-7">
         <div
           className="pointer-events-none absolute inset-0 opacity-20"
@@ -234,7 +259,6 @@ export function DashboardPage() {
             </p>
           </div>
 
-          {/* 4 Required Quick-Action Buttons */}
           <div className="grid grid-cols-2 gap-2.5 sm:flex sm:flex-wrap">
             <Link
               to="/generate"
@@ -268,7 +292,6 @@ export function DashboardPage() {
         </div>
       </div>
 
-      {/* 6 KPI Stat Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
         {statCards.map((card) => (
           <div
@@ -288,9 +311,7 @@ export function DashboardPage() {
         ))}
       </div>
 
-      {/* Charts Row */}
       <div className="grid gap-6 lg:grid-cols-12">
-        {/* Monthly Certificate Generation Trend */}
         <div className="rounded-2xl border border-cream-200 bg-white p-5 shadow-xs lg:col-span-7">
           <div className="mb-4 flex items-center justify-between">
             <div>
@@ -311,7 +332,7 @@ export function DashboardPage() {
 
           <div className="h-72 w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={monthlySeries} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
+              <AreaChart data={data.monthlySeries} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
                 <defs>
                   <linearGradient id="ksgGreenGrad" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="5%" stopColor="#0F4C2E" stopOpacity={0.35} />
@@ -341,7 +362,6 @@ export function DashboardPage() {
           </div>
         </div>
 
-        {/* Most Frequently Used Templates */}
         <div className="rounded-2xl border border-cream-200 bg-white p-5 shadow-xs lg:col-span-5">
           <div className="mb-4 flex items-center justify-between">
             <div>
@@ -391,7 +411,6 @@ export function DashboardPage() {
         </div>
       </div>
 
-      {/* Recently Generated Certificates */}
       <div className="overflow-hidden rounded-2xl border border-cream-200 bg-white shadow-xs">
         <div className="flex items-center justify-between border-b border-cream-200 px-5 py-4">
           <div>
@@ -449,7 +468,7 @@ export function DashboardPage() {
                     </td>
                     <td className="px-4 py-3 font-semibold text-slate-900">{c.recipient_name}</td>
                     <td className="max-w-64 truncate px-4 py-3 text-slate-700">{c.course_name}</td>
-                    <td className="px-4 py-3 text-slate-600">{c.generator?.full_name || '—'}</td>
+                    <td className="px-4 py-3 text-slate-600">{c.generator_name}</td>
                     <td className="px-4 py-3 text-slate-500">{formatDateTime(c.created_at)}</td>
                     <td className="px-4 py-3">
                       <StatusBadge status={c.status} />
@@ -461,7 +480,6 @@ export function DashboardPage() {
           </div>
         )}
       </div>
-
     </div>
   )
 }

@@ -32,15 +32,34 @@ export function LoginPage() {
   }, [loading, user, profile, navigate, from])
 
   useEffect(() => {
-    if (!isSupabaseConfigured) return
-    void supabase.rpc('get_public_branding').then(
-      ({ data }) => {
-        if (data && typeof data === 'object') {
-          setBranding((prev) => ({ ...prev, ...(data as Partial<PublicBranding>) }))
+    let cancelled = false
+    const loadBranding = async () => {
+      try {
+        const res = await fetch('/api/branding', { headers: { Accept: 'application/json' } })
+        if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
+          const data = (await res.json()) as Partial<PublicBranding>
+          if (!cancelled && data) {
+            setBranding((prev) => ({ ...prev, ...data }))
+            return
+          }
         }
-      },
-      () => {}
-    )
+      } catch {
+        // Fallback to direct RPC in local Vite dev
+      }
+      if (!isSupabaseConfigured || cancelled) return
+      void supabase.rpc('get_public_branding').then(
+        ({ data }) => {
+          if (!cancelled && data && typeof data === 'object') {
+            setBranding((prev) => ({ ...prev, ...(data as Partial<PublicBranding>) }))
+          }
+        },
+        () => {}
+      )
+    }
+    void loadBranding()
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   const handleSubmit = async (e: FormEvent) => {

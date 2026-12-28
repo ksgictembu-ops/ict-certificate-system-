@@ -23,6 +23,7 @@ import { formatDateTime, formatDisplayDate, logActivity, sanitizeFilename, today
 import { issueCertificate, reserveCertificateNumbers } from '@/lib/certificateService'
 import { mergePdfDocuments, triggerBlobDownload } from '@/lib/pdfGenerator'
 import { uploadCertificatePdf } from '@/lib/storage'
+import { sanitizeImportedText, sanitizeRowsForExcel } from '@/lib/security'
 import { CertificateCanvas } from '@/components/certificates/CertificateCanvas'
 import { LoadingSpinner, PageHeader, StatusBadge } from '@/components/ui/SharedUI'
 import type { CertificateBatch, CertificateTemplate, Signatory } from '@/types'
@@ -344,7 +345,7 @@ export function BulkGeneratePage() {
       fallbacks: { title: string; start: string; end: string; issue: string }
     ) => {
       const built: BulkRow[] = records.map((rec, idx) => {
-        const readStr = (col: string) => (col ? String(rec[col] ?? '').trim() : '')
+        const readStr = (col: string) => (col ? sanitizeImportedText(rec[col], 200) : '')
         const parsedStart = colMap.training_start_date ? parseFlexibleDate(rec[colMap.training_start_date]) : ''
         const parsedEnd = colMap.training_end_date ? parseFlexibleDate(rec[colMap.training_end_date]) : ''
         const parsedIssue = colMap.issue_date ? parseFlexibleDate(rec[colMap.issue_date]) : ''
@@ -771,7 +772,7 @@ export function BulkGeneratePage() {
       Remarks: r.errorMessage || r.duplicateReason || r.errors.join('; ') || 'OK',
     }))
 
-    const ws = XLSX.utils.json_to_sheet(reportRows)
+    const ws = XLSX.utils.json_to_sheet(sanitizeRowsForExcel(reportRows))
     ws['!cols'] = [
       { wch: 8 },
       { wch: 28 },

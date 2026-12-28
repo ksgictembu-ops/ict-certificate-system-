@@ -4,6 +4,7 @@ import { Search, History, FileSpreadsheet, ChevronLeft, ChevronRight } from 'luc
 import { supabase } from '@/lib/supabase'
 import { useToast } from '@/contexts/ToastContext'
 import { formatDateTime, todayIsoDate } from '@/lib/utils'
+import { sanitizeRowsForExcel } from '@/lib/security'
 import { EmptyState, LoadingSpinner, PageHeader } from '@/components/ui/SharedUI'
 import type { ActivityLog } from '@/types'
 
@@ -67,15 +68,17 @@ export function ActivityLogsPage() {
 
   const handleExportLogs = () => {
     const ws = XLSX.utils.json_to_sheet(
-      logs.map((l) => ({
-        'Date & Time': formatDateTime(l.created_at),
-        User: l.user_name || 'System',
-        Email: l.user_email || '',
-        Role: l.user_role || '',
-        Category: l.entity_type,
-        Action: l.action,
-        Description: l.description,
-      }))
+      sanitizeRowsForExcel(
+        logs.map((l) => ({
+          'Date & Time': formatDateTime(l.created_at),
+          User: l.user_name || 'System',
+          Email: l.user_email || '',
+          Role: l.user_role || '',
+          Category: l.entity_type,
+          Action: l.action,
+          Description: l.description,
+        }))
+      )
     )
     const wb = XLSX.utils.book_new()
     XLSX.utils.book_append_sheet(wb, ws, 'Activity Logs')

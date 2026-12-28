@@ -4,10 +4,25 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.49.4'
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+const ALLOWED_ORIGINS = new Set([
+  'https://ksgictembu-ops-ict-certificate-syst.vercel.app',
+  'https://ksgictembu-ops-ict-certificate-system-ksgictembu-7033.vercel.app',
+  'http://localhost:5173',
+  'http://localhost:4173',
+])
+
+function buildCorsHeaders(req: Request) {
+  const origin = req.headers.get('Origin') || ''
+  const allowedOrigin = ALLOWED_ORIGINS.has(origin)
+    ? origin
+    : 'https://ksgictembu-ops-ict-certificate-syst.vercel.app'
+  return {
+    'Access-Control-Allow-Origin': allowedOrigin,
+    Vary: 'Origin',
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'X-Content-Type-Options': 'nosniff',
+  }
 }
 
 interface ActionPayload {
@@ -25,8 +40,16 @@ interface ActionPayload {
 }
 
 Deno.serve(async (req: Request) => {
+  const corsHeaders = buildCorsHeaders(req)
+
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders })
+  }
+  if (req.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'Method not allowed.' }), {
+      status: 405,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    })
   }
 
   try {
@@ -80,6 +103,15 @@ Deno.serve(async (req: Request) => {
       .single()
 
     if (profileError || !callerProfile || !callerProfile.is_active || callerProfile.role !== 'ict_admin') {
+      await adminClient.from('security_events').insert({
+        severity: 'high',
+        event_type: 'unauthorized_admin_function_call',
+        actor_user_id: caller.id,
+        actor_email: caller.email || null,
+        target_entity: 'edge_function:manage-ict-users',
+        summary: `Blocked unauthorized access attempt to manage-ict-users by ${caller.email || caller.id}`,
+        auto_action_taken: 'Returned 403 Forbidden',
+      })
       return new Response(
         JSON.stringify({ error: 'Forbidden: Only active ICT Administrators can manage staff accounts.' }),
         { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }

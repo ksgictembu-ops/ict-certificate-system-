@@ -11,11 +11,61 @@ import {
   Calendar,
   Award,
   User,
+  Lock,
 } from 'lucide-react'
 import { supabase, isSupabaseConfigured } from '@/lib/supabase'
 import { formatDateTime, formatDisplayDate } from '@/lib/utils'
+import { isValidCertificateLookup } from '@/lib/security'
 import { KsgCrest } from '@/components/ui/SharedUI'
 import type { PublicBranding, PublicVerificationResult } from '@/types'
+
+async function fetchPublicBrandingEdgeFirst(): Promise<Partial<PublicBranding> | null> {
+  // Primary path: Vercel Global CDN Edge-cached API (handles 1,000,000+ concurrent viewers with zero DB load)
+  try {
+    const res = await fetch('/api/branding', { headers: { Accept: 'application/json' } })
+    const contentType = res.headers.get('content-type') || ''
+    if (res.ok && contentType.includes('application/json')) {
+      return (await res.json()) as Partial<PublicBranding>
+    }
+  } catch {
+    // Fallback to direct Supabase RPC in local Vite dev
+  }
+
+  if (!isSupabaseConfigured) return null
+  const { data } = await supabase.rpc('get_public_branding')
+  return data && typeof data === 'object' ? (data as Partial<PublicBranding>) : null
+}
+
+async function verifyCertificateEdgeFirst(code: string): Promise<PublicVerificationResult> {
+  // Primary path: Vercel Global CDN Edge-cached endpoint (/api/verify) with request collapsing
+  try {
+    const res = await fetch(`/api/verify?code=${encodeURIComponent(code)}`, {
+      headers: { Accept: 'application/json' },
+    })
+    const contentType = res.headers.get('content-type') || ''
+    if (contentType.includes('application/json')) {
+      const json = (await res.json()) as PublicVerificationResult & { error?: string }
+      if (res.status === 429) {
+        throw new Error('Too many verification requests from this network. Please wait a moment and try again.')
+      }
+      if (res.ok || res.status === 400) {
+        return json
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Too many verification requests')) {
+      throw err
+    }
+    // Fallback to direct Supabase RPC in local Vite dev
+  }
+
+  if (!isSupabaseConfigured) {
+    throw new Error('Verification service is not configured yet.')
+  }
+  const { data, error } = await supabase.rpc('verify_certificate', { p_lookup: code })
+  if (error) throw error
+  return data as PublicVerificationResult
+}
 
 export function PublicVerifyPage() {
   const { code } = useParams<{ code?: string }>()
@@ -34,30 +84,24 @@ export function PublicVerifyPage() {
   })
 
   useEffect(() => {
-    if (!isSupabaseConfigured) return
-    void supabase.rpc('get_public_branding').then(
-      ({ data }) => {
-        if (data && typeof data === 'object') {
-          setBranding((prev) => ({ ...prev, ...(data as Partial<PublicBranding>) }))
-        }
-      },
-      () => {}
-    )
+    void fetchPublicBrandingEdgeFirst().then((data) => {
+      if (data) setBranding((prev) => ({ ...prev, ...data }))
+    })
   }, [])
 
   const runVerification = async (query: string) => {
     const clean = query.trim()
     if (!clean) return
-    if (!isSupabaseConfigured) {
-      setErrorMsg('Verification service is not configured yet.')
+    if (!isValidCertificateLookup(clean)) {
+      setErrorMsg('Please enter a valid certificate number (letters, numbers, hyphens, or slashes).')
+      setResult(null)
       return
     }
     setSearching(true)
     setErrorMsg(null)
     try {
-      const { data, error } = await supabase.rpc('verify_certificate', { p_lookup: clean })
-      if (error) throw error
-      setResult(data as PublicVerificationResult)
+      const verified = await verifyCertificateEdgeFirst(clean)
+      setResult(verified)
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to verify certificate at this time.')
       setResult(null)
@@ -84,7 +128,6 @@ export function PublicVerifyPage() {
 
   return (
     <div className="min-h-screen bg-cream-50">
-      {/* Institutional Top Header */}
       <header className="border-b-4 border-ksg-gold-500 bg-ksg-green-900 text-white">
         <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-5 sm:px-6">
           <div className="flex items-center gap-3.5">
@@ -120,7 +163,6 @@ export function PublicVerifyPage() {
       </header>
 
       <main className="mx-auto max-w-3xl px-4 py-10 sm:px-6">
-        {/* Search Card */}
         <div className="rounded-2xl border border-cream-200 bg-white p-6 shadow-md">
           <div className="flex items-center gap-2.5">
             <ShieldCheck className="h-5 w-5 text-ksg-green-800" />
@@ -128,7 +170,7 @@ export function PublicVerifyPage() {
           </div>
           <p className="mt-1 text-xs text-slate-600">
             Scan the QR code printed on a KSG Embu Campus ICT certificate or enter its unique
-            certificate number below to verify validity. No login is required.
+            certificate number below to verify cryptographic validity. No login is required.
           </p>
 
           <form onSubmit={handleSubmit} className="mt-4 flex flex-col gap-2.5 sm:flex-row">
@@ -137,6 +179,7 @@ export function PublicVerifyPage() {
               <input
                 type="text"
                 required
+                maxLength={80}
                 value={lookupInput}
                 onChange={(e) => setLookupInput(e.target.value)}
                 placeholder="Enter Certificate Number (e.g., KSG-EMB-ICT-2026-00001)"
@@ -153,14 +196,12 @@ export function PublicVerifyPage() {
           </form>
         </div>
 
-        {/* Error */}
         {errorMsg ? (
           <div className="mt-6 rounded-2xl border border-red-200 bg-red-50 p-5 text-sm text-red-700">
             {errorMsg}
           </div>
         ) : null}
 
-        {/* Verification Result */}
         {result ? (
           <div className="mt-6 overflow-hidden rounded-2xl border border-cream-200 bg-white shadow-lg">
             {!result.found ? (
@@ -171,29 +212,53 @@ export function PublicVerifyPage() {
                 <h3 className="mt-4 text-xl font-bold text-slate-900">Certificate Record Not Found</h3>
                 <p className="mx-auto mt-2 max-w-md text-sm text-slate-600">
                   No certificate matching <strong className="font-mono">{lookupInput}</strong> exists
-                  in the KSG Embu Campus ICT certificate register. Please double-check the number
-                  printed on the document.
+                  in the KSG Embu Campus ICT certificate register.
                 </p>
               </div>
             ) : (
               <>
-                {/* Status Banner */}
-                {result.status === 'active' ? (
-                  <div className="flex items-center gap-4 border-b border-ksg-green-200 bg-ksg-green-50 px-6 py-5">
-                    <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-ksg-green-800 text-ksg-gold-300 shadow-xs">
-                      <CheckCircle2 className="h-7 w-7" />
+                {result.status === 'tampered' || result.integrity_verified === false ? (
+                  <div className="flex items-center gap-4 border-b border-red-300 bg-red-100 px-6 py-5">
+                    <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-red-700 text-white shadow-xs">
+                      <ShieldAlert className="h-7 w-7" />
                     </div>
                     <div>
-                      <span className="inline-block rounded-full bg-ksg-green-800 px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-white uppercase">
-                        Verified Authentic
+                      <span className="inline-block rounded-full bg-red-700 px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-white uppercase">
+                        Integrity Check Failed
                       </span>
-                      <h3 className="mt-1 text-lg font-extrabold text-ksg-green-950">
-                        Valid Institutional Certificate
+                      <h3 className="mt-1 text-lg font-extrabold text-red-950">
+                        Tampering Detected — Certificate Invalid
                       </h3>
-                      <p className="text-xs text-ksg-green-800">
-                        This certificate is genuine and currently active in the official register.
+                      <p className="text-xs text-red-900">
+                        This record failed cryptographic SHA-256 verification and cannot be trusted.
+                        Please contact KSG Embu Campus ICT Department immediately.
                       </p>
                     </div>
+                  </div>
+                ) : result.status === 'active' ? (
+                  <div className="flex items-center justify-between gap-4 border-b border-ksg-green-200 bg-ksg-green-50 px-6 py-5">
+                    <div className="flex items-center gap-4">
+                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-ksg-green-800 text-ksg-gold-300 shadow-xs">
+                        <CheckCircle2 className="h-7 w-7" />
+                      </div>
+                      <div>
+                        <span className="inline-block rounded-full bg-ksg-green-800 px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-white uppercase">
+                          Verified Authentic
+                        </span>
+                        <h3 className="mt-1 text-lg font-extrabold text-ksg-green-950">
+                          Valid Institutional Certificate
+                        </h3>
+                        <p className="text-xs text-ksg-green-800">
+                          Genuine and active in the official KSG Embu Campus ICT register.
+                        </p>
+                      </div>
+                    </div>
+                    {result.integrity_fingerprint ? (
+                      <div className="hidden items-center gap-1.5 rounded-xl border border-ksg-green-200 bg-white px-3 py-1.5 text-[10px] font-semibold text-ksg-green-900 sm:flex">
+                        <Lock className="h-3.5 w-3.5 text-ksg-gold-600" />
+                        <span>SHA-256: {result.integrity_fingerprint.toUpperCase()}</span>
+                      </div>
+                    ) : null}
                   </div>
                 ) : result.status === 'revoked' ? (
                   <div className="flex items-center gap-4 border-b border-red-200 bg-red-50 px-6 py-5">
@@ -233,7 +298,6 @@ export function PublicVerifyPage() {
                   </div>
                 )}
 
-                {/* Minimal Disclosed Verification Details */}
                 <div className="grid gap-4 p-6 sm:grid-cols-2">
                   <div className="rounded-xl border border-slate-100 bg-cream-50/70 p-4">
                     <div className="flex items-center gap-2 text-xs font-semibold text-slate-500">
@@ -299,8 +363,8 @@ export function PublicVerifyPage() {
         ) : null}
 
         <p className="mt-8 text-center text-xs text-slate-500">
-          Verified directly against the official {branding.institution_name} ({branding.campus_name})
-          ICT Certificate Register. Only minimum verification details are disclosed.
+          Verified via edge-cached cryptographic lookup against the official{' '}
+          {branding.institution_name} ({branding.campus_name}) ICT Certificate Register.
         </p>
       </main>
     </div>

@@ -8,9 +8,16 @@ import {
   type ReactNode,
 } from 'react'
 import type { Session, User } from '@supabase/supabase-js'
+import { ShieldAlert, Clock } from 'lucide-react'
 import { supabase, isSupabaseConfigured } from '@/lib/supabase'
 import { logActivity } from '@/lib/utils'
+import { getClientFingerprint } from '@/lib/security'
+import { invalidateCache } from '@/lib/queryCache'
 import type { Profile, SystemSettings } from '@/types'
+
+const IDLE_TIMEOUT_MS = 15 * 60 * 1000 // 15 minutes automatic idle logout
+const IDLE_WARN_WINDOW_MS = 60 * 1000 // 60-second warning countdown before sign-out
+const SESSION_WATCHDOG_MS = 60 * 1000 // Re-verify active status & lockdown every 60s
 
 interface AuthContextValue {
   session: Session | null
@@ -20,6 +27,7 @@ interface AuthContextValue {
   loading: boolean
   isAdmin: boolean
   isConfigured: boolean
+  isLockdown: boolean
   signIn: (email: string, password: string) => Promise<{ error: string | null }>
   signOut: () => Promise<void>
   refreshProfile: () => Promise<void>
@@ -34,7 +42,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<Profile | null>(null)
   const [settings, setSettings] = useState<SystemSettings | null>(null)
   const [loading, setLoading] = useState(true)
+  const [idleWarnSeconds, setIdleWarnSeconds] = useState<number | null>(null)
+
   const mountedRef = useRef(true)
+  const lastActivityRef = useRef<number>(Date.now())
 
   const loadSettings = useCallback(async () => {
     if (!isSupabaseConfigured) return
@@ -50,7 +61,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const loadProfile = useCallback(
-    async (userId: string): Promise<{ profile: Profile | null; errorCode?: string; errorMessage?: string }> => {
+    async (
+      userId: string
+    ): Promise<{ profile: Profile | null; errorCode?: string; errorMessage?: string }> => {
       if (!isSupabaseConfigured) return { profile: null }
       const { data, error } = await supabase
         .from('profiles')
@@ -70,6 +83,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     },
     []
   )
+
+  const forceLocalSignOut = useCallback(async (globalScope = false) => {
+    invalidateCache()
+    setIdleWarnSeconds(null)
+    try {
+      await supabase.auth.signOut(globalScope ? { scope: 'global' } : undefined)
+    } catch {
+      // Ignore network sign-out failures while clearing local session state
+    }
+    if (mountedRef.current) {
+      setSession(null)
+      setUser(null)
+      setProfile(null)
+    }
+  }, [])
 
   useEffect(() => {
     mountedRef.current = true
@@ -97,12 +125,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             loadSettings(),
           ])
           if (profRes.profile && !profRes.profile.is_active) {
-            await supabase.auth.signOut()
-            if (!cancelled) {
-              setSession(null)
-              setUser(null)
-              setProfile(null)
-            }
+            await forceLocalSignOut(true)
           }
         }
       } catch (err) {
@@ -120,9 +143,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setSession(nextSession)
       setUser(nextSession?.user ?? null)
       if (nextSession?.user) {
+        lastActivityRef.current = Date.now()
         void Promise.all([loadProfile(nextSession.user.id), loadSettings()])
       } else {
         setProfile(null)
+        setIdleWarnSeconds(null)
       }
     })
 
@@ -131,23 +156,132 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       mountedRef.current = false
       subscription.unsubscribe()
     }
-  }, [loadProfile, loadSettings])
+  }, [loadProfile, loadSettings, forceLocalSignOut])
+
+  // Autonomous Session Watchdog: detects account auto-freeze / deactivation or Emergency Lockdown in real time
+  useEffect(() => {
+    if (!user?.id || !isSupabaseConfigured) return
+
+    const verifyLiveStanding = async () => {
+      const [profRes] = await Promise.all([loadProfile(user.id), loadSettings()])
+      if (profRes.profile && !profRes.profile.is_active) {
+        await forceLocalSignOut(true)
+      }
+    }
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void verifyLiveStanding()
+      }
+    }, SESSION_WATCHDOG_MS)
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void verifyLiveStanding()
+      }
+    }
+
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [user?.id, loadProfile, loadSettings, forceLocalSignOut])
+
+  // 15-Minute Automatic Inactivity Session Lockout (protects unattended ICT office terminals)
+  useEffect(() => {
+    if (!user?.id) {
+      setIdleWarnSeconds(null)
+      return
+    }
+
+    lastActivityRef.current = Date.now()
+    let lastEventMark = 0
+
+    const recordActivity = () => {
+      const now = Date.now()
+      if (now - lastEventMark < 2000) return
+      lastEventMark = now
+      lastActivityRef.current = now
+      setIdleWarnSeconds((prev) => (prev !== null ? null : prev))
+    }
+
+    const events: Array<keyof WindowEventMap> = ['mousemove', 'keydown', 'click', 'scroll', 'touchstart']
+    for (const ev of events) {
+      window.addEventListener(ev, recordActivity, { passive: true })
+    }
+
+    const checker = window.setInterval(() => {
+      const elapsed = Date.now() - lastActivityRef.current
+      const remaining = IDLE_TIMEOUT_MS - elapsed
+      if (remaining <= 0) {
+        void forceLocalSignOut(false)
+      } else if (remaining <= IDLE_WARN_WINDOW_MS) {
+        setIdleWarnSeconds(Math.ceil(remaining / 1000))
+      } else {
+        setIdleWarnSeconds((prev) => (prev !== null ? null : prev))
+      }
+    }, 1000)
+
+    return () => {
+      window.clearInterval(checker)
+      for (const ev of events) {
+        window.removeEventListener(ev, recordActivity)
+      }
+    }
+  }, [user?.id, forceLocalSignOut])
 
   const signIn = useCallback(
     async (email: string, password: string): Promise<{ error: string | null }> => {
       if (!isSupabaseConfigured) {
         return {
           error:
-            'Supabase credentials are not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY in your .env file.',
+            'Supabase credentials are not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY in your environment.',
         }
       }
 
+      const normalizedEmail = email.trim().toLowerCase()
+      const fingerprint = getClientFingerprint()
+
+      // 1. Check server-side brute-force lockout guard (gracefully skipped if upgrade SQL not yet applied)
+      try {
+        const { data: guard } = await supabase.rpc('check_login_guard', {
+          p_email: normalizedEmail,
+        })
+        if (guard && typeof guard === 'object' && (guard as { allowed?: boolean }).allowed === false) {
+          const secs = Number((guard as { remaining_seconds?: number }).remaining_seconds || 900)
+          const mins = Math.max(1, Math.ceil(secs / 60))
+          return {
+            error: `Account temporarily locked by brute-force defense. Try again in ${mins} minute${mins === 1 ? '' : 's'} or ask an ICT Administrator to unlock it.`,
+          }
+        }
+      } catch {
+        // Guard RPC optional until security migration is applied
+      }
+
       const { data, error } = await supabase.auth.signInWithPassword({
-        email: email.trim().toLowerCase(),
+        email: normalizedEmail,
         password,
       })
 
       if (error) {
+        // Record failed login attempt in brute-force tracker
+        try {
+          const { data: rec } = await supabase.rpc('record_login_result', {
+            p_email: normalizedEmail,
+            p_success: false,
+            p_fingerprint: fingerprint,
+          })
+          if (rec && typeof rec === 'object' && (rec as { allowed?: boolean }).allowed === false) {
+            const secs = Number((rec as { remaining_seconds?: number }).remaining_seconds || 900)
+            const mins = Math.max(1, Math.ceil(secs / 60))
+            return {
+              error: `Too many failed sign-in attempts. This account is now locked for ${mins} minutes for security.`,
+            }
+          }
+        } catch {
+          // Ignore if security RPC not yet installed
+        }
         return { error: error.message }
       }
 
@@ -155,10 +289,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return { error: 'Authentication succeeded but no user session was returned.' }
       }
 
+      // Reset brute-force failure counter on successful password verification
+      void supabase.rpc('record_login_result', {
+        p_email: normalizedEmail,
+        p_success: true,
+        p_fingerprint: fingerprint,
+      }).then(() => {}, () => {})
+
       const [profRes] = await Promise.all([loadProfile(data.user.id), loadSettings()])
 
       if (profRes.errorCode === 'PGRST205' || profRes.errorCode === '42P01') {
-        await supabase.auth.signOut()
+        await forceLocalSignOut(false)
         return {
           error:
             'Supabase database tables are not created yet (missing public.profiles). Open your Supabase Dashboard SQL Editor, paste and run supabase/ALL_IN_ONE_SETUP.sql, then sign in again.',
@@ -166,7 +307,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       if (profRes.errorMessage) {
-        await supabase.auth.signOut()
+        await forceLocalSignOut(false)
         return {
           error: `Database error while loading ICT profile: ${profRes.errorMessage}`,
         }
@@ -174,7 +315,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const prof = profRes.profile
       if (!prof) {
-        await supabase.auth.signOut()
+        await forceLocalSignOut(false)
         return {
           error:
             'No authorized ICT staff profile found for this account. Contact the ICT Administrator.',
@@ -182,14 +323,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       if (!prof.is_active) {
-        await supabase.auth.signOut()
-        setProfile(null)
+        await forceLocalSignOut(true)
         return {
-          error: 'This ICT staff account has been deactivated. Contact the ICT Administrator.',
+          error:
+            'This ICT staff account is suspended or deactivated. Contact the ICT Administrator.',
         }
       }
 
-      // Record last login timestamp and audit trail
+      lastActivityRef.current = Date.now()
       const nowIso = new Date().toISOString()
       void supabase.from('profiles').update({ last_login_at: nowIso }).eq('id', prof.id)
       void logActivity({
@@ -202,7 +343,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       return { error: null }
     },
-    [loadProfile, loadSettings]
+    [loadProfile, loadSettings, forceLocalSignOut]
   )
 
   const signOut = useCallback(async () => {
@@ -216,11 +357,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         description: `${currentProfile.full_name} signed out of the ICT Certificate System`,
       })
     }
-    await supabase.auth.signOut()
-    setSession(null)
-    setUser(null)
-    setProfile(null)
-  }, [profile])
+    await forceLocalSignOut(false)
+  }, [profile, forceLocalSignOut])
 
   const refreshProfile = useCallback(async () => {
     if (user?.id) {
@@ -242,6 +380,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         loading,
         isAdmin: profile?.role === 'ict_admin',
         isConfigured: isSupabaseConfigured,
+        isLockdown: Boolean(settings?.emergency_lockdown),
         signIn,
         signOut,
         refreshProfile,
@@ -249,6 +388,46 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }}
     >
       {children}
+
+      {/* Idle Inactivity Auto-Lockout Warning Modal */}
+      {idleWarnSeconds !== null && user ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-sm rounded-2xl border border-ksg-gold-300 bg-white p-6 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-ksg-gold-50 text-ksg-gold-700">
+                <Clock className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Session Timeout Warning</h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                  For institutional security, your ICT session will automatically sign out in{' '}
+                  <strong className="text-red-600">{idleWarnSeconds}s</strong> due to inactivity.
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => void signOut()}
+                className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Sign Out Now
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  lastActivityRef.current = Date.now()
+                  setIdleWarnSeconds(null)
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-ksg-green-800 px-4 py-2 text-xs font-semibold text-white hover:bg-ksg-green-900"
+              >
+                <ShieldAlert className="h-3.5 w-3.5" />
+                Stay Signed In
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </AuthContext.Provider>
   )
 }

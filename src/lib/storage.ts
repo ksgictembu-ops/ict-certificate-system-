@@ -1,16 +1,25 @@
 import { supabase } from './supabase'
 import { sanitizeFilename } from './utils'
+import { validateImageUploadFile } from './security'
 
 export async function uploadTemplateAsset(
   folder: 'backgrounds' | 'logos' | 'signatures' | 'elements',
   file: File
 ): Promise<{ path: string; publicUrl: string }> {
-  const ext = file.name.split('.').pop()?.toLowerCase() || 'png'
+  // Enforce strict binary magic-byte inspection + 8MB size cap before touching Supabase Storage
+  await validateImageUploadFile(file, 8 * 1024 * 1024)
+
+  const extMap: Record<string, string> = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/webp': 'webp',
+  }
+  const ext = extMap[file.type] || 'png'
   const baseName = sanitizeFilename(file.name.replace(/\.[^.]+$/, '')) || folder
   const path = `${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${baseName}.${ext}`
 
   const { error } = await supabase.storage.from('template-assets').upload(path, file, {
-    cacheControl: '3600',
+    cacheControl: '86400',
     upsert: true,
     contentType: file.type || 'image/png',
   })
@@ -28,6 +37,10 @@ export async function uploadCertificatePdf(
   pdfBytes: Uint8Array,
   subFolder = 'generated'
 ): Promise<string> {
+  if (pdfBytes.byteLength < 100 || pdfBytes[0] !== 0x25 || pdfBytes[1] !== 0x50) {
+    throw new Error('Generated artifact failed PDF signature validation.')
+  }
+
   const year = new Date().getFullYear()
   const safeName = sanitizeFilename(certificateNumber)
   const path = `${subFolder}/${year}/${safeName}.pdf`

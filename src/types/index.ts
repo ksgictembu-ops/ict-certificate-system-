@@ -227,6 +227,9 @@ export interface SystemSettings {
   verification_base_url: string | null
   qr_size_px: number
   prevent_duplicate_certificates: boolean
+  emergency_lockdown?: boolean
+  lockdown_reason?: string | null
+  lockdown_activated_at?: string | null
   updated_by: string | null
   created_at: string
   updated_at: string
@@ -249,7 +252,9 @@ export interface ActivityLog {
 export interface PublicVerificationResult {
   found: boolean
   is_valid: boolean
-  status?: CertificateStatus
+  integrity_verified?: boolean
+  integrity_fingerprint?: string
+  status?: CertificateStatus | 'tampered'
   certificate_number?: string
   recipient_name?: string
   course_name?: string
@@ -262,6 +267,34 @@ export interface PublicVerificationResult {
   issue_date?: string
   revoked_at?: string | null
   revocation_reason?: string | null
+}
+
+export interface SecurityEvent {
+  id: string
+  severity: 'low' | 'medium' | 'high' | 'critical'
+  event_type: string
+  actor_user_id: string | null
+  actor_email: string | null
+  target_entity: string | null
+  target_id: string | null
+  summary: string
+  details: Record<string, unknown>
+  auto_action_taken: string | null
+  resolved: boolean
+  resolved_at: string | null
+  resolved_by: string | null
+  created_at: string
+}
+
+export interface SecurityLoginAttempt {
+  email_normalized: string
+  failed_count: number
+  lockout_count: number
+  first_failed_at: string | null
+  last_failed_at: string | null
+  locked_until: string | null
+  last_fingerprint: string | null
+  updated_at: string
 }
 
 export interface PublicBranding {
