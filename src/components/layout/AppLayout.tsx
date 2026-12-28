@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/contexts/ToastContext'
+import { prefetchRoute } from '@/lib/routePrefetch'
 import { KsgCrest } from '@/components/ui/SharedUI'
 
 interface NavItem {
@@ -128,6 +129,8 @@ export function AppLayout() {
                 <NavLink
                   to={item.to}
                   end={item.to === '/'}
+                  onMouseEnter={() => prefetchRoute(item.to)}
+                  onFocus={() => prefetchRoute(item.to)}
                   onClick={() => setSidebarOpen(false)}
                   className={({ isActive }) =>
                     `group flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-all ${
@@ -224,6 +227,7 @@ export function AppLayout() {
             </span>
             <NavLink
               to="/generate"
+              onMouseEnter={() => prefetchRoute('/generate')}
               className="inline-flex items-center gap-1.5 rounded-lg bg-ksg-green-800 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-ksg-green-900"
             >
               <FilePlus2 className="h-3.5 w-3.5" />

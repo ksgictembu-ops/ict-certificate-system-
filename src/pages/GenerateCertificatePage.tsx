@@ -16,6 +16,7 @@ import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/contexts/ToastContext'
 import { formatCertNumberPreview, formatDisplayDate, sanitizeFilename, todayIsoDate } from '@/lib/utils'
 import { issueCertificate } from '@/lib/certificateService'
+import { getCachedSignatories, getCachedSync, getCachedTemplates, invalidateCache } from '@/lib/queryCache'
 import { printPdfBytes, triggerBlobDownload } from '@/lib/pdfGenerator'
 import { CertificateCanvas } from '@/components/certificates/CertificateCanvas'
 import { LoadingSpinner, PageHeader } from '@/components/ui/SharedUI'
@@ -35,9 +36,11 @@ export function GenerateCertificatePage() {
   const { profile, settings } = useAuth()
   const toast = useToast()
 
-  const [templates, setTemplates] = useState<CertificateTemplate[]>([])
-  const [signatories, setSignatories] = useState<Signatory[]>([])
-  const [loading, setLoading] = useState(true)
+  const cachedTpls = getCachedSync<CertificateTemplate[]>('templates:active')
+  const cachedSigs = getCachedSync<Signatory[]>('signatories:active')
+  const [templates, setTemplates] = useState<CertificateTemplate[]>(cachedTpls || [])
+  const [signatories, setSignatories] = useState<Signatory[]>(cachedSigs || [])
+  const [loading, setLoading] = useState(!(cachedTpls && cachedSigs))
   const [generating, setGenerating] = useState(false)
 
   // Form fields
@@ -75,28 +78,14 @@ export function GenerateCertificatePage() {
   useEffect(() => {
     let cancelled = false
     const load = async () => {
-      setLoading(true)
+      if (!(getCachedSync('templates:active') && getCachedSync('signatories:active'))) {
+        setLoading(true)
+      }
       try {
-        const [tplRes, sigRes] = await Promise.all([
-          supabase
-            .from('certificate_templates')
-            .select('*')
-            .eq('is_active', true)
-            .order('is_default', { ascending: false })
-            .order('name'),
-          supabase
-            .from('signatories')
-            .select('*')
-            .eq('is_active', true)
-            .order('is_default', { ascending: false })
-            .order('full_name'),
+        const [tplList, sigList] = await Promise.all([
+          getCachedTemplates(true),
+          getCachedSignatories(true),
         ])
-
-        if (tplRes.error) throw tplRes.error
-        if (sigRes.error) throw sigRes.error
-
-        const tplList = (tplRes.data || []) as CertificateTemplate[]
-        const sigList = (sigRes.data || []) as Signatory[]
 
         if (!cancelled) {
           setTemplates(tplList)
@@ -108,14 +97,14 @@ export function GenerateCertificatePage() {
             tplList[0]
 
           if (chosenTpl) {
-            setTemplateId(chosenTpl.id)
+            setTemplateId((curr) => curr || chosenTpl.id)
             const defaultSig =
               sigList.find((s) => s.id === chosenTpl.default_signatory_id) ||
               sigList.find((s) => s.id === settings?.default_signatory_id) ||
               sigList[0]
-            if (defaultSig) setSignatoryId(defaultSig.id)
+            if (defaultSig) setSignatoryId((curr) => curr || defaultSig.id)
           } else if (sigList[0]) {
-            setSignatoryId(sigList[0].id)
+            setSignatoryId((curr) => curr || sigList[0].id)
           }
         }
       } catch (err) {
@@ -255,6 +244,8 @@ export function GenerateCertificatePage() {
         record: result.certificate,
         pdfBytes: result.pdfBytes,
       })
+      invalidateCache('dashboard:')
+      invalidateCache('reports:')
       toast.success(
         'Certificate generated!',
         `Issued ${result.certificate.certificate_number} for ${result.certificate.recipient_name}.`

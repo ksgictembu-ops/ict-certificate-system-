@@ -26,7 +26,8 @@ import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/contexts/ToastContext'
 import { formatDateTime } from '@/lib/utils'
-import { cachedQuery } from '@/lib/queryCache'
+import { cachedQuery, getCachedSync } from '@/lib/queryCache'
+import { prefetchRoute } from '@/lib/routePrefetch'
 import { LoadingSpinner, StatusBadge } from '@/components/ui/SharedUI'
 import type { CertificateRecord, CertificateTemplate } from '@/types'
 
@@ -149,23 +150,28 @@ async function fetchDashboardDataFast(): Promise<DashboardData> {
 export function DashboardPage() {
   const { profile, settings } = useAuth()
   const toast = useToast()
-  const [loading, setLoading] = useState(true)
-  const [data, setData] = useState<DashboardData>({
-    totalCertificates: 0,
-    todayCertificates: 0,
-    monthCertificates: 0,
-    totalTemplates: 0,
-    totalRecipients: 0,
-    totalBatches: 0,
-    recentCertificates: [],
-    topTemplates: [],
-    monthlySeries: [],
-  })
+  const cachedInit = getCachedSync<DashboardData>('dashboard:stats')
+  const [loading, setLoading] = useState(!cachedInit)
+  const [data, setData] = useState<DashboardData>(
+    cachedInit || {
+      totalCertificates: 0,
+      todayCertificates: 0,
+      monthCertificates: 0,
+      totalTemplates: 0,
+      totalRecipients: 0,
+      totalBatches: 0,
+      recentCertificates: [],
+      topTemplates: [],
+      monthlySeries: [],
+    }
+  )
 
   useEffect(() => {
     let cancelled = false
     const load = async () => {
-      setLoading(true)
+      if (!getCachedSync<DashboardData>('dashboard:stats')) {
+        setLoading(true)
+      }
       try {
         const result = await cachedQuery('dashboard:stats', fetchDashboardDataFast, 20_000)
         if (!cancelled) setData(result)
@@ -262,6 +268,7 @@ export function DashboardPage() {
           <div className="grid grid-cols-2 gap-2.5 sm:flex sm:flex-wrap">
             <Link
               to="/generate"
+              onMouseEnter={() => prefetchRoute('/generate')}
               className="inline-flex items-center justify-center gap-2 rounded-xl bg-ksg-gold-500 px-4 py-2.5 text-xs font-bold text-ksg-green-950 shadow-xs transition hover:bg-ksg-gold-400"
             >
               <FilePlus2 className="h-4 w-4" />
@@ -269,6 +276,7 @@ export function DashboardPage() {
             </Link>
             <Link
               to="/bulk-generate"
+              onMouseEnter={() => prefetchRoute('/bulk-generate')}
               className="inline-flex items-center justify-center gap-2 rounded-xl bg-white px-4 py-2.5 text-xs font-bold text-ksg-green-900 shadow-xs transition hover:bg-ksg-green-50"
             >
               <Files className="h-4 w-4" />
@@ -276,6 +284,7 @@ export function DashboardPage() {
             </Link>
             <Link
               to="/templates/new"
+              onMouseEnter={() => prefetchRoute('/templates/new')}
               className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/25 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-white/20"
             >
               <LayoutTemplate className="h-4 w-4" />
@@ -283,6 +292,7 @@ export function DashboardPage() {
             </Link>
             <Link
               to="/certificates"
+              onMouseEnter={() => prefetchRoute('/certificates')}
               className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/25 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-white/20"
             >
               <Award className="h-4 w-4" />

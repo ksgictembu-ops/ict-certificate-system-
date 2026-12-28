@@ -17,6 +17,7 @@ import { useToast } from '@/contexts/ToastContext'
 import { formatDateTime, formatDisplayDate, todayIsoDate } from '@/lib/utils'
 import { triggerBlobDownload } from '@/lib/pdfGenerator'
 import { sanitizeRowsForExcel } from '@/lib/security'
+import { cachedQuery, getCachedSync } from '@/lib/queryCache'
 import { LoadingSpinner, PageHeader, StatusBadge } from '@/components/ui/SharedUI'
 import type { CertificateBatch, CertificateRecord } from '@/types'
 
@@ -41,35 +42,60 @@ export function ReportsPage() {
   const [exportingPdf, setExportingPdf] = useState(false)
 
   const loadReports = useCallback(async () => {
-    setLoading(true)
+    const cacheKey = `reports:${dateFrom || 'all'}:${dateTo || 'all'}`
+    const cached = getCachedSync<{ certs: CertificateRecord[]; batches: CertificateBatch[] }>(cacheKey)
+    if (cached) {
+      setCertificates(cached.certs)
+      setBatches(cached.batches)
+      setLoading(false)
+    } else {
+      setLoading(true)
+    }
+
     try {
-      let certQuery = supabase
-        .from('certificates')
-        .select('*, generator:profiles!certificates_generated_by_fkey(full_name, email)')
-        .order('created_at', { ascending: false })
-        .limit(5000)
+      const result = await cachedQuery(
+        cacheKey,
+        async () => {
+          // Lean column projections omit large template_snapshot & column_mapping JSONB (~95% payload reduction)
+          let certQuery = supabase
+            .from('certificates')
+            .select(
+              'id, certificate_number, recipient_name, course_name, certificate_title, training_start_date, training_end_date, issue_date, template_name, status, revoked_at, revocation_reason, reissued_from_id, generated_by, created_at, generator:profiles!certificates_generated_by_fkey(full_name, email)'
+            )
+            .order('created_at', { ascending: false })
+            .limit(5000)
 
-      let batchQuery = supabase
-        .from('certificate_batches')
-        .select('*, creator:profiles!certificate_batches_created_by_fkey(full_name, email), template:certificate_templates(name)')
-        .order('created_at', { ascending: false })
-        .limit(500)
+          let batchQuery = supabase
+            .from('certificate_batches')
+            .select(
+              'id, batch_code, source_filename, total_records, valid_records, generated_count, failed_count, duplicate_count, status, created_at, creator:profiles!certificate_batches_created_by_fkey(full_name, email), template:certificate_templates(name)'
+            )
+            .order('created_at', { ascending: false })
+            .limit(500)
 
-      if (dateFrom) {
-        certQuery = certQuery.gte('created_at', `${dateFrom}T00:00:00`)
-        batchQuery = batchQuery.gte('created_at', `${dateFrom}T00:00:00`)
-      }
-      if (dateTo) {
-        certQuery = certQuery.lte('created_at', `${dateTo}T23:59:59`)
-        batchQuery = batchQuery.lte('created_at', `${dateTo}T23:59:59`)
-      }
+          if (dateFrom) {
+            certQuery = certQuery.gte('created_at', `${dateFrom}T00:00:00`)
+            batchQuery = batchQuery.gte('created_at', `${dateFrom}T00:00:00`)
+          }
+          if (dateTo) {
+            certQuery = certQuery.lte('created_at', `${dateTo}T23:59:59`)
+            batchQuery = batchQuery.lte('created_at', `${dateTo}T23:59:59`)
+          }
 
-      const [cRes, bRes] = await Promise.all([certQuery, batchQuery])
-      if (cRes.error) throw cRes.error
-      if (bRes.error) throw bRes.error
+          const [cRes, bRes] = await Promise.all([certQuery, batchQuery])
+          if (cRes.error) throw cRes.error
+          if (bRes.error) throw bRes.error
 
-      setCertificates((cRes.data || []) as CertificateRecord[])
-      setBatches((bRes.data || []) as CertificateBatch[])
+          return {
+            certs: (cRes.data || []) as unknown as CertificateRecord[],
+            batches: (bRes.data || []) as unknown as CertificateBatch[],
+          }
+        },
+        30_000
+      )
+
+      setCertificates(result.certs)
+      setBatches(result.batches)
     } catch (err) {
       toast.error('Failed to load reports', err instanceof Error ? err.message : 'Database error')
     } finally {

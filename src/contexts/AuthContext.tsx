@@ -13,11 +13,49 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase'
 import { logActivity } from '@/lib/utils'
 import { getClientFingerprint } from '@/lib/security'
 import { invalidateCache } from '@/lib/queryCache'
+import { warmCoreRoutesOnIdle } from '@/lib/routePrefetch'
 import type { Profile, SystemSettings } from '@/types'
 
 const IDLE_TIMEOUT_MS = 15 * 60 * 1000 // 15 minutes automatic idle logout
 const IDLE_WARN_WINDOW_MS = 60 * 1000 // 60-second warning countdown before sign-out
 const SESSION_WATCHDOG_MS = 60 * 1000 // Re-verify active status & lockdown every 60s
+const SESSION_HYDRATION_KEY = 'ksg_ict_ui_hydration_v1'
+
+interface HydrationSnapshot {
+  userId: string
+  profile: Profile
+  settings: SystemSettings | null
+  savedAt: number
+}
+
+function readHydrationSnapshot(): HydrationSnapshot | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_HYDRATION_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as HydrationSnapshot
+    if (!parsed?.userId || !parsed?.profile) return null
+    // Expire UI hydration snapshot after 30 minutes
+    if (Date.now() - parsed.savedAt > 30 * 60 * 1000) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function writeHydrationSnapshot(userId: string, profile: Profile | null, settings: SystemSettings | null): void {
+  try {
+    if (!profile) {
+      sessionStorage.removeItem(SESSION_HYDRATION_KEY)
+      return
+    }
+    sessionStorage.setItem(
+      SESSION_HYDRATION_KEY,
+      JSON.stringify({ userId, profile, settings, savedAt: Date.now() })
+    )
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 interface AuthContextValue {
   session: Session | null
@@ -47,8 +85,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const mountedRef = useRef(true)
   const lastActivityRef = useRef<number>(Date.now())
 
-  const loadSettings = useCallback(async () => {
-    if (!isSupabaseConfigured) return
+  const loadSettings = useCallback(async (): Promise<SystemSettings | null> => {
+    if (!isSupabaseConfigured) return null
     const { data, error } = await supabase
       .from('certificate_system_settings')
       .select('*')
@@ -56,8 +94,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .maybeSingle()
 
     if (!error && data && mountedRef.current) {
-      setSettings(data as SystemSettings)
+      const next = data as SystemSettings
+      setSettings(next)
+      return next
     }
+    return null
   }, [])
 
   const loadProfile = useCallback(
@@ -86,6 +127,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const forceLocalSignOut = useCallback(async (globalScope = false) => {
     invalidateCache()
+    try {
+      sessionStorage.removeItem(SESSION_HYDRATION_KEY)
+    } catch {
+      // ignore
+    }
     setIdleWarnSeconds(null)
     try {
       await supabase.auth.signOut(globalScope ? { scope: 'global' } : undefined)
@@ -120,12 +166,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setUser(initialSession?.user ?? null)
 
         if (initialSession?.user) {
-          const [profRes] = await Promise.all([
+          // Instant UI hydration from sessionStorage avoids waiting for network RTT on reloads
+          const cached = readHydrationSnapshot()
+          if (cached && cached.userId === initialSession.user.id && cached.profile.is_active) {
+            setProfile(cached.profile)
+            if (cached.settings) setSettings(cached.settings)
+            setLoading(false)
+            warmCoreRoutesOnIdle()
+            // Revalidate silently in background to enforce active status & fresh settings
+            void Promise.all([loadProfile(initialSession.user.id), loadSettings()]).then(
+              ([profRes, freshSettings]) => {
+                if (cancelled) return
+                if (profRes.profile && !profRes.profile.is_active) {
+                  void forceLocalSignOut(true)
+                } else if (profRes.profile) {
+                  writeHydrationSnapshot(initialSession.user.id, profRes.profile, freshSettings)
+                }
+              }
+            )
+            return
+          }
+
+          const [profRes, freshSettings] = await Promise.all([
             loadProfile(initialSession.user.id),
             loadSettings(),
           ])
           if (profRes.profile && !profRes.profile.is_active) {
             await forceLocalSignOut(true)
+          } else if (profRes.profile) {
+            writeHydrationSnapshot(initialSession.user.id, profRes.profile, freshSettings)
+            warmCoreRoutesOnIdle()
           }
         }
       } catch (err) {
@@ -296,7 +366,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         p_fingerprint: fingerprint,
       }).then(() => {}, () => {})
 
-      const [profRes] = await Promise.all([loadProfile(data.user.id), loadSettings()])
+      const [profRes, freshSettings] = await Promise.all([loadProfile(data.user.id), loadSettings()])
 
       if (profRes.errorCode === 'PGRST205' || profRes.errorCode === '42P01') {
         await forceLocalSignOut(false)
@@ -331,6 +401,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       lastActivityRef.current = Date.now()
+      writeHydrationSnapshot(prof.id, prof, freshSettings)
+      warmCoreRoutesOnIdle()
       const nowIso = new Date().toISOString()
       void supabase.from('profiles').update({ last_login_at: nowIso }).eq('id', prof.id)
       void logActivity({

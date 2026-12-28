@@ -41,6 +41,7 @@ import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/contexts/ToastContext'
 import { logActivity } from '@/lib/utils'
 import { uploadTemplateAsset } from '@/lib/storage'
+import { invalidateCache } from '@/lib/queryCache'
 import { generateCertificatePdfBytes, triggerBlobDownload } from '@/lib/pdfGenerator'
 import {
   buildEmptyTemplateDraft,
@@ -620,6 +621,7 @@ export function TemplateDesignerPage() {
           description: `Updated certificate template "${payload.name}"`,
         })
         toast.success('Template saved', `"${payload.name}" changes have been saved.`)
+        invalidateCache('templates:')
       } else {
         if (isAdmin && draft.is_default) {
           await supabase.from('certificate_templates').update({ is_default: false }).neq('id', '00000000-0000-0000-0000-000000000000')
@@ -639,6 +641,7 @@ export function TemplateDesignerPage() {
           description: `Created new certificate template "${payload.name}"`,
         })
         toast.success('Template created', `"${payload.name}" is now available for certificate generation.`)
+        invalidateCache('templates:')
         navigate(`/templates/${data.id}/edit`, { replace: true })
       }
     } catch (err) {

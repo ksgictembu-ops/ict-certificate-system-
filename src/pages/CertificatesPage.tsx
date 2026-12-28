@@ -29,6 +29,7 @@ import {
 import { downloadCertificatePdfBytes } from '@/lib/storage'
 import { generateCertificatePdfBytes, printPdfBytes, triggerBlobDownload } from '@/lib/pdfGenerator'
 import { issueCertificate } from '@/lib/certificateService'
+import { getCachedSignatories, getCachedTemplates, invalidateCache } from '@/lib/queryCache'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState, LoadingSpinner, PageHeader, StatusBadge } from '@/components/ui/SharedUI'
 import type { CertificateRecord, CertificateStatus, CertificateTemplate, Signatory } from '@/types'
@@ -91,23 +92,24 @@ export function CertificatesPage() {
   }, [searchQuery])
 
   useEffect(() => {
-    void Promise.all([
-      supabase.from('certificate_templates').select('*').order('name'),
-      supabase.from('signatories').select('*').order('full_name'),
-    ]).then(([tRes, sRes]) => {
-      setTemplates((tRes.data || []) as CertificateTemplate[])
-      setSignatories((sRes.data || []) as Signatory[])
-    })
+    void Promise.all([getCachedTemplates(false), getCachedSignatories(false)]).then(
+      ([tpls, sigs]) => {
+        setTemplates(tpls)
+        setSignatories(sigs)
+      }
+    )
   }, [])
 
   const loadCertificates = useCallback(async () => {
     setLoading(true)
     try {
+      // Lean projection excludes heavy template_snapshot JSONB (~90% smaller & faster pagination)
       let query = supabase
         .from('certificates')
-        .select('*, generator:profiles!certificates_generated_by_fkey(full_name, email)', {
-          count: 'exact',
-        })
+        .select(
+          'id, certificate_number, verification_token, recipient_id, recipient_name, course_name, certificate_title, training_start_date, training_end_date, issue_date, institution_name, campus_name, department_name, template_id, template_name, signatory_id, signatory_name, signatory_designation, batch_id, pdf_storage_path, qr_code_url, status, revoked_at, revoked_by, revocation_reason, reissued_from_id, reissue_count, download_count, generated_by, created_at, updated_at, generator:profiles!certificates_generated_by_fkey(full_name, email)',
+          { count: 'exact' }
+        )
         .order('created_at', { ascending: false })
 
       if (debouncedQuery) {
@@ -156,10 +158,21 @@ export function CertificatesPage() {
       }
     }
 
-    const tpl =
+    let tpl =
       (cert.template_snapshot as CertificateTemplate | null) ||
       templates.find((t) => t.id === cert.template_id) ||
       templates[0]
+
+    if (!cert.template_snapshot) {
+      const { data: snapRow } = await supabase
+        .from('certificates')
+        .select('template_snapshot')
+        .eq('id', cert.id)
+        .maybeSingle()
+      if (snapRow?.template_snapshot) {
+        tpl = snapRow.template_snapshot as CertificateTemplate
+      }
+    }
 
     if (!tpl) {
       throw new Error('Stored PDF was not found and no template snapshot is available.')
@@ -283,6 +296,8 @@ export function CertificatesPage() {
       })
 
       toast.success('Certificate revoked', `${revokeTarget.certificate_number} is now marked as revoked.`)
+      invalidateCache('dashboard:')
+      invalidateCache('reports:')
       setRevokeTarget(null)
       setRevokeReason('')
       await loadCertificates()
@@ -349,6 +364,8 @@ export function CertificatesPage() {
         'Certificate reissued',
         `Issued replacement ${result.certificate.certificate_number} (superseding ${reissueTarget.certificate_number}).`
       )
+      invalidateCache('dashboard:')
+      invalidateCache('reports:')
       setReissueTarget(null)
       await loadCertificates()
     } catch (err) {

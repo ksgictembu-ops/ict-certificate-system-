@@ -1,5 +1,8 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { memo, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import QRCode from 'qrcode'
+
+// Module-level QR data-URL cache eliminates redundant canvas QR generation on re-renders
+const qrDataUrlCache = new Map<string, string>()
 import { applyTextTransform, resolvePlaceholders, SAMPLE_PLACEHOLDER_DATA } from '@/lib/templatePresets'
 import { KsgCrest } from '@/components/ui/SharedUI'
 import type {
@@ -255,7 +258,7 @@ function SealEmblem({ el }: { el: CanvasElement }) {
   )
 }
 
-export function CertificateCanvas({
+export const CertificateCanvas = memo(function CertificateCanvas({
   template,
   data,
   showRawPlaceholders = false,
@@ -298,6 +301,11 @@ export function CertificateCanvas({
       setQrPreviewUrl('')
       return
     }
+    const cached = qrDataUrlCache.get(effectiveVerifyUrl)
+    if (cached) {
+      setQrPreviewUrl(cached)
+      return
+    }
     let cancelled = false
     QRCode.toDataURL(effectiveVerifyUrl, {
       width: 240,
@@ -306,6 +314,11 @@ export function CertificateCanvas({
       color: { dark: '#0B3A22', light: '#FFFFFF' },
     })
       .then((url) => {
+        if (qrDataUrlCache.size > 200) {
+          const firstKey = qrDataUrlCache.keys().next().value
+          if (firstKey) qrDataUrlCache.delete(firstKey)
+        }
+        qrDataUrlCache.set(effectiveVerifyUrl, url)
         if (!cancelled) setQrPreviewUrl(url)
       })
       .catch(() => {})
@@ -598,12 +611,14 @@ export function CertificateCanvas({
               {el.type === 'image' ? (
                 <div className="flex h-full w-full items-center justify-center">
                   {el.imageUrl ? (
-                    <img
-                      src={el.imageUrl}
-                      alt={el.label}
-                      draggable={false}
-                      className="max-h-full max-w-full object-contain"
-                    />
+                      <img
+                        src={el.imageUrl}
+                        alt={el.label}
+                        loading="lazy"
+                        decoding="async"
+                        draggable={false}
+                        className="max-h-full max-w-full object-contain"
+                      />
                   ) : (
                     <div className="flex h-full w-full items-center justify-center rounded border border-dashed border-slate-300 bg-slate-50 text-[10px] text-slate-400">
                       Upload Image
@@ -675,4 +690,4 @@ export function CertificateCanvas({
       </div>
     </div>
   )
-}
+})

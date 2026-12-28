@@ -21,6 +21,7 @@ import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/contexts/ToastContext'
 import { formatDateTime, formatDisplayDate, logActivity, sanitizeFilename, todayIsoDate } from '@/lib/utils'
 import { issueCertificate, reserveCertificateNumbers } from '@/lib/certificateService'
+import { getCachedSignatories, getCachedSync, getCachedTemplates, invalidateCache } from '@/lib/queryCache'
 import { mergePdfDocuments, triggerBlobDownload } from '@/lib/pdfGenerator'
 import { uploadCertificatePdf } from '@/lib/storage'
 import { sanitizeImportedText, sanitizeRowsForExcel } from '@/lib/security'
@@ -164,10 +165,12 @@ export function BulkGeneratePage() {
   const toast = useToast()
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const [templates, setTemplates] = useState<CertificateTemplate[]>([])
-  const [signatories, setSignatories] = useState<Signatory[]>([])
+  const cachedTpls = getCachedSync<CertificateTemplate[]>('templates:active')
+  const cachedSigs = getCachedSync<Signatory[]>('signatories:active')
+  const [templates, setTemplates] = useState<CertificateTemplate[]>(cachedTpls || [])
+  const [signatories, setSignatories] = useState<Signatory[]>(cachedSigs || [])
   const [recentBatches, setRecentBatches] = useState<CertificateBatch[]>([])
-  const [loadingInit, setLoadingInit] = useState(true)
+  const [loadingInit, setLoadingInit] = useState(!(cachedTpls && cachedSigs))
 
   // File & Mapping state
   const [filename, setFilename] = useState('')
@@ -206,45 +209,37 @@ export function BulkGeneratePage() {
   const [mergedPdfBytes, setMergedPdfBytes] = useState<Uint8Array | null>(null)
 
   const loadInit = useCallback(async () => {
-    setLoadingInit(true)
+    if (!(getCachedSync('templates:active') && getCachedSync('signatories:active'))) {
+      setLoadingInit(true)
+    }
     try {
-      const [tplRes, sigRes, batchRes] = await Promise.all([
-        supabase
-          .from('certificate_templates')
-          .select('*')
-          .eq('is_active', true)
-          .order('is_default', { ascending: false })
-          .order('name'),
-        supabase
-          .from('signatories')
-          .select('*')
-          .eq('is_active', true)
-          .order('is_default', { ascending: false })
-          .order('full_name'),
+      const [tplList, sigList, batchRes] = await Promise.all([
+        getCachedTemplates(true),
+        getCachedSignatories(true),
         supabase
           .from('certificate_batches')
-          .select('*, creator:profiles!certificate_batches_created_by_fkey(full_name, email), template:certificate_templates(name)')
+          .select(
+            'id, batch_code, source_filename, total_records, valid_records, generated_count, failed_count, duplicate_count, status, created_at, creator:profiles!certificate_batches_created_by_fkey(full_name, email), template:certificate_templates(name)'
+          )
           .order('created_at', { ascending: false })
           .limit(8),
       ])
 
-      const tplList = (tplRes.data || []) as CertificateTemplate[]
-      const sigList = (sigRes.data || []) as Signatory[]
       setTemplates(tplList)
       setSignatories(sigList)
-      setRecentBatches((batchRes.data || []) as CertificateBatch[])
+      setRecentBatches((batchRes.data || []) as unknown as CertificateBatch[])
 
       const defaultTpl =
         tplList.find((t) => t.id === settings?.default_template_id) || tplList[0]
       if (defaultTpl) {
-        setTemplateId(defaultTpl.id)
+        setTemplateId((curr) => curr || defaultTpl.id)
         const sig =
           sigList.find((s) => s.id === defaultTpl.default_signatory_id) ||
           sigList.find((s) => s.id === settings?.default_signatory_id) ||
           sigList[0]
-        if (sig) setSignatoryId(sig.id)
+        if (sig) setSignatoryId((curr) => curr || sig.id)
       } else if (sigList[0]) {
-        setSignatoryId(sigList[0].id)
+        setSignatoryId((curr) => curr || sigList[0].id)
       }
     } catch (err) {
       toast.error('Failed to load bulk module', err instanceof Error ? err.message : 'Database error')
@@ -570,59 +565,159 @@ export function BulkGeneratePage() {
 
       let generatedCount = 0
       let failedCount = 0
+      let processedCount = 0
+      const orderedPdfBytes: Array<Uint8Array | null> = new Array(validRows.length).fill(null)
 
-      // 3. Process each valid recipient row sequentially with live UI progress
-      for (let i = 0; i < validRows.length; i++) {
-        const row = validRows[i]
-        const reservedNum = reservedNumbers[i]
+      // 3. Process valid rows using a 4-worker parallel pool (~4x faster while preserving PDF order)
+      const WORKER_CONCURRENCY = Math.min(4, validRows.length)
+      let cursor = 0
 
+      const runWorker = async () => {
+        while (true) {
+          const i = cursor++
+          if (i >= validRows.length) break
+          const row = validRows[i]
+          const reservedNum = reservedNumbers[i]
+
+          setRows((prev) =>
+            prev.map((r) => (r.rowNumber === row.rowNumber ? { ...r, runStatus: 'generating' } : r))
+          )
+
+          try {
+            const { certificate, pdfBytes } = await issueCertificate({
+              recipientName: row.recipient_name,
+              courseName: row.course_name,
+              certificateTitle: row.certificate_title,
+              trainingStartDate: row.training_start_date,
+              trainingEndDate: row.training_end_date,
+              issueDate: row.issue_date,
+              template: selectedTemplate,
+              signatory: selectedSignatory,
+              settings,
+              profile,
+              batchId: batchRow.id,
+              reservedCertificateNumber: reservedNum,
+              imageBytesCache,
+              skipUsageIncrement: true,
+              skipActivityLog: true,
+            })
+
+            generatedCount++
+            orderedPdfBytes[i] = pdfBytes
+            zip.file(
+              `${sanitizeFilename(certificate.certificate_number)}_${sanitizeFilename(certificate.recipient_name)}.pdf`,
+              pdfBytes
+            )
+
+            batchItemsToInsert.push({
+              batch_id: batchRow.id,
+              row_number: row.rowNumber,
+              recipient_name: row.recipient_name,
+              course_name: row.course_name,
+              certificate_title: row.certificate_title,
+              training_start_date: row.training_start_date,
+              training_end_date: row.training_end_date,
+              issue_date: row.issue_date,
+              raw_data: row.raw,
+              status: 'generated',
+              certificate_id: certificate.id,
+            })
+
+            setRows((prev) =>
+              prev.map((r) =>
+                r.rowNumber === row.rowNumber
+                  ? {
+                      ...r,
+                      runStatus: 'generated',
+                      certificateNumber: certificate.certificate_number,
+                      verificationUrl: certificate.qr_code_url,
+                      errorMessage: undefined,
+                    }
+                  : r
+              )
+            )
+          } catch (err) {
+            failedCount++
+            const msg = err instanceof Error ? err.message : 'PDF generation or database error'
+            batchItemsToInsert.push({
+              batch_id: batchRow.id,
+              row_number: row.rowNumber,
+              recipient_name: row.recipient_name,
+              course_name: row.course_name,
+              certificate_title: row.certificate_title,
+              training_start_date: row.training_start_date || null,
+              training_end_date: row.training_end_date || null,
+              issue_date: row.issue_date || null,
+              raw_data: row.raw,
+              status: 'failed',
+              error_message: msg,
+            })
+
+            setRows((prev) =>
+              prev.map((r) =>
+                r.rowNumber === row.rowNumber ? { ...r, runStatus: 'failed', errorMessage: msg } : r
+              )
+            )
+          }
+
+          processedCount++
+          setProgress({
+            processed: processedCount,
+            total: validRows.length,
+            generated: generatedCount,
+            failed: failedCount,
+          })
+        }
+      }
+
+      // Prime first row if multiple rows so shared imageBytesCache populates once before fanning out
+      if (validRows.length > 1) {
+        const firstIdx = cursor++
+        const firstRow = validRows[firstIdx]
+        const firstNum = reservedNumbers[firstIdx]
         setRows((prev) =>
-          prev.map((r) => (r.rowNumber === row.rowNumber ? { ...r, runStatus: 'generating' } : r))
+          prev.map((r) => (r.rowNumber === firstRow.rowNumber ? { ...r, runStatus: 'generating' } : r))
         )
-
         try {
           const { certificate, pdfBytes } = await issueCertificate({
-            recipientName: row.recipient_name,
-            courseName: row.course_name,
-            certificateTitle: row.certificate_title,
-            trainingStartDate: row.training_start_date,
-            trainingEndDate: row.training_end_date,
-            issueDate: row.issue_date,
+            recipientName: firstRow.recipient_name,
+            courseName: firstRow.course_name,
+            certificateTitle: firstRow.certificate_title,
+            trainingStartDate: firstRow.training_start_date,
+            trainingEndDate: firstRow.training_end_date,
+            issueDate: firstRow.issue_date,
             template: selectedTemplate,
             signatory: selectedSignatory,
             settings,
             profile,
             batchId: batchRow.id,
-            reservedCertificateNumber: reservedNum,
+            reservedCertificateNumber: firstNum,
             imageBytesCache,
             skipUsageIncrement: true,
             skipActivityLog: true,
           })
-
           generatedCount++
-          allPdfBytes.push(pdfBytes)
+          orderedPdfBytes[firstIdx] = pdfBytes
           zip.file(
             `${sanitizeFilename(certificate.certificate_number)}_${sanitizeFilename(certificate.recipient_name)}.pdf`,
             pdfBytes
           )
-
           batchItemsToInsert.push({
             batch_id: batchRow.id,
-            row_number: row.rowNumber,
-            recipient_name: row.recipient_name,
-            course_name: row.course_name,
-            certificate_title: row.certificate_title,
-            training_start_date: row.training_start_date,
-            training_end_date: row.training_end_date,
-            issue_date: row.issue_date,
-            raw_data: row.raw,
+            row_number: firstRow.rowNumber,
+            recipient_name: firstRow.recipient_name,
+            course_name: firstRow.course_name,
+            certificate_title: firstRow.certificate_title,
+            training_start_date: firstRow.training_start_date,
+            training_end_date: firstRow.training_end_date,
+            issue_date: firstRow.issue_date,
+            raw_data: firstRow.raw,
             status: 'generated',
             certificate_id: certificate.id,
           })
-
           setRows((prev) =>
             prev.map((r) =>
-              r.rowNumber === row.rowNumber
+              r.rowNumber === firstRow.rowNumber
                 ? {
                     ...r,
                     runStatus: 'generated',
@@ -638,32 +733,34 @@ export function BulkGeneratePage() {
           const msg = err instanceof Error ? err.message : 'PDF generation or database error'
           batchItemsToInsert.push({
             batch_id: batchRow.id,
-            row_number: row.rowNumber,
-            recipient_name: row.recipient_name,
-            course_name: row.course_name,
-            certificate_title: row.certificate_title,
-            training_start_date: row.training_start_date || null,
-            training_end_date: row.training_end_date || null,
-            issue_date: row.issue_date || null,
-            raw_data: row.raw,
+            row_number: firstRow.rowNumber,
+            recipient_name: firstRow.recipient_name,
+            course_name: firstRow.course_name,
+            certificate_title: firstRow.certificate_title,
+            training_start_date: firstRow.training_start_date || null,
+            training_end_date: firstRow.training_end_date || null,
+            issue_date: firstRow.issue_date || null,
+            raw_data: firstRow.raw,
             status: 'failed',
             error_message: msg,
           })
-
           setRows((prev) =>
             prev.map((r) =>
-              r.rowNumber === row.rowNumber ? { ...r, runStatus: 'failed', errorMessage: msg } : r
+              r.rowNumber === firstRow.rowNumber ? { ...r, runStatus: 'failed', errorMessage: msg } : r
             )
           )
         }
-
-        setProgress({
-          processed: i + 1,
-          total: validRows.length,
-          generated: generatedCount,
-          failed: failedCount,
-        })
+        processedCount++
+        setProgress({ processed: processedCount, total: validRows.length, generated: generatedCount, failed: failedCount })
       }
+
+      await Promise.all(Array.from({ length: WORKER_CONCURRENCY }, () => runWorker()))
+
+      for (const b of orderedPdfBytes) {
+        if (b) allPdfBytes.push(b)
+      }
+      invalidateCache('dashboard:')
+      invalidateCache('reports:')
 
       // 4. Insert all batch items in chunks of 100
       for (let i = 0; i < batchItemsToInsert.length; i += 100) {

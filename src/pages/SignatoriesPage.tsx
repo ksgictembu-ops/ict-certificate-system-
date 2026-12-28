@@ -15,6 +15,7 @@ import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/contexts/ToastContext'
 import { logActivity } from '@/lib/utils'
 import { uploadTemplateAsset } from '@/lib/storage'
+import { getCachedSignatories, getCachedSync, getCachedTemplates, invalidateCache } from '@/lib/queryCache'
 import { EmptyState, LoadingSpinner, PageHeader } from '@/components/ui/SharedUI'
 import type { CertificateTemplate, Signatory } from '@/types'
 
@@ -23,9 +24,11 @@ export function SignatoriesPage() {
   const toast = useToast()
   const fileRef = useRef<HTMLInputElement>(null)
 
-  const [signatories, setSignatories] = useState<Signatory[]>([])
-  const [templates, setTemplates] = useState<CertificateTemplate[]>([])
-  const [loading, setLoading] = useState(true)
+  const cachedSigs = getCachedSync<Signatory[]>('signatories:all')
+  const cachedTpls = getCachedSync<CertificateTemplate[]>('templates:all')
+  const [signatories, setSignatories] = useState<Signatory[]>(cachedSigs || [])
+  const [templates, setTemplates] = useState<CertificateTemplate[]>(cachedTpls || [])
+  const [loading, setLoading] = useState(!(cachedSigs && cachedTpls))
 
   // Add/Edit Modal
   const [modalOpen, setModalOpen] = useState(false)
@@ -44,27 +47,26 @@ export function SignatoriesPage() {
   const [selectedTemplateIds, setSelectedTemplateIds] = useState<string[]>([])
   const [assigning, setAssigning] = useState(false)
 
-  const loadData = useCallback(async () => {
-    setLoading(true)
-    try {
-      const [sigRes, tplRes] = await Promise.all([
-        supabase
-          .from('signatories')
-          .select('*')
-          .order('is_default', { ascending: false })
-          .order('is_active', { ascending: false })
-          .order('full_name'),
-        supabase.from('certificate_templates').select('*').order('name'),
-      ])
-      if (sigRes.error) throw sigRes.error
-      setSignatories((sigRes.data || []) as Signatory[])
-      setTemplates((tplRes.data || []) as CertificateTemplate[])
-    } catch (err) {
-      toast.error('Load failed', err instanceof Error ? err.message : 'Unable to load signatories.')
-    } finally {
-      setLoading(false)
-    }
-  }, [toast])
+  const loadData = useCallback(
+    async (forceRefresh = false) => {
+      if (!forceRefresh && !(getCachedSync('signatories:all') && getCachedSync('templates:all'))) {
+        setLoading(true)
+      }
+      try {
+        const [sigs, tpls] = await Promise.all([
+          getCachedSignatories(false, forceRefresh),
+          getCachedTemplates(false, forceRefresh),
+        ])
+        setSignatories(sigs)
+        setTemplates(tpls)
+      } catch (err) {
+        toast.error('Load failed', err instanceof Error ? err.message : 'Unable to load signatories.')
+      } finally {
+        setLoading(false)
+      }
+    },
+    [toast]
+  )
 
   useEffect(() => {
     void loadData()
@@ -180,7 +182,8 @@ export function SignatoriesPage() {
       }
 
       setModalOpen(false)
-      await loadData()
+      invalidateCache('signatories:')
+      await loadData(true)
     } catch (err) {
       toast.error('Save failed', err instanceof Error ? err.message : 'Unable to save signatory.')
     } finally {
@@ -202,7 +205,8 @@ export function SignatoriesPage() {
         description: `${next ? 'Activated' : 'Deactivated'} signatory ${sig.full_name}`,
       })
       toast.success(next ? 'Signatory activated' : 'Signatory deactivated', sig.full_name)
-      await loadData()
+      invalidateCache('signatories:')
+      await loadData(true)
     } catch (err) {
       toast.error('Update failed', err instanceof Error ? err.message : 'Unable to change status.')
     }
@@ -246,8 +250,9 @@ export function SignatoriesPage() {
         description: `Assigned ${assignTarget.full_name} to ${selectedTemplateIds.length} certificate template(s)`,
       })
       toast.success('Templates updated', `Updated default signatory assignments for ${assignTarget.full_name}.`)
+      invalidateCache('templates:')
       setAssignTarget(null)
-      await loadData()
+      await loadData(true)
     } catch (err) {
       toast.error('Assignment failed', err instanceof Error ? err.message : 'Unable to update templates.')
     } finally {

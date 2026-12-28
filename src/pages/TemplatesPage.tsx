@@ -17,6 +17,7 @@ import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/contexts/ToastContext'
 import { logActivity } from '@/lib/utils'
 import { cloneDesignConfig } from '@/lib/templatePresets'
+import { getCachedSignatories, getCachedSync, getCachedTemplates, invalidateCache } from '@/lib/queryCache'
 import { CertificateCanvas } from '@/components/certificates/CertificateCanvas'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState, LoadingSpinner, PageHeader } from '@/components/ui/SharedUI'
@@ -27,9 +28,15 @@ export function TemplatesPage() {
   const toast = useToast()
   const navigate = useNavigate()
 
-  const [templates, setTemplates] = useState<CertificateTemplate[]>([])
-  const [signatoriesMap, setSignatoriesMap] = useState<Record<string, Signatory>>({})
-  const [loading, setLoading] = useState(true)
+  const cachedTpls = getCachedSync<CertificateTemplate[]>('templates:all')
+  const [templates, setTemplates] = useState<CertificateTemplate[]>(cachedTpls || [])
+  const [signatoriesMap, setSignatoriesMap] = useState<Record<string, Signatory>>(() => {
+    const cachedSigs = getCachedSync<Signatory[]>('signatories:all') || []
+    const m: Record<string, Signatory> = {}
+    for (const s of cachedSigs) m[s.id] = s
+    return m
+  })
+  const [loading, setLoading] = useState(!cachedTpls)
   const [search, setSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('all')
   const [orientationFilter, setOrientationFilter] = useState<'all' | 'landscape' | 'portrait'>('all')
@@ -37,32 +44,32 @@ export function TemplatesPage() {
   const [deleting, setDeleting] = useState(false)
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null)
 
-  const loadData = useCallback(async () => {
-    setLoading(true)
-    try {
-      const [tplRes, sigRes] = await Promise.all([
-        supabase
-          .from('certificate_templates')
-          .select('*')
-          .order('is_default', { ascending: false })
-          .order('updated_at', { ascending: false }),
-        supabase.from('signatories').select('*'),
-      ])
-
-      if (tplRes.error) throw tplRes.error
-      setTemplates((tplRes.data || []) as CertificateTemplate[])
-
-      const sigMap: Record<string, Signatory> = {}
-      for (const s of (sigRes.data || []) as Signatory[]) {
-        sigMap[s.id] = s
+  const loadData = useCallback(
+    async (forceRefresh = false) => {
+      if (!forceRefresh && !getCachedSync('templates:all')) {
+        setLoading(true)
       }
-      setSignatoriesMap(sigMap)
-    } catch (err) {
-      toast.error('Failed to load templates', err instanceof Error ? err.message : 'Database error')
-    } finally {
-      setLoading(false)
-    }
-  }, [toast])
+      try {
+        const [tpls, sigs] = await Promise.all([
+          getCachedTemplates(false, forceRefresh),
+          getCachedSignatories(false, forceRefresh),
+        ])
+
+        setTemplates(tpls)
+
+        const sigMap: Record<string, Signatory> = {}
+        for (const s of sigs) {
+          sigMap[s.id] = s
+        }
+        setSignatoriesMap(sigMap)
+      } catch (err) {
+        toast.error('Failed to load templates', err instanceof Error ? err.message : 'Database error')
+      } finally {
+        setLoading(false)
+      }
+    },
+    [toast]
+  )
 
   useEffect(() => {
     void loadData()
@@ -124,7 +131,8 @@ export function TemplatesPage() {
       })
 
       toast.success('Template duplicated', `"${data.name}" is ready for editing.`)
-      await loadData()
+      invalidateCache('templates:')
+      await loadData(true)
     } catch (err) {
       toast.error('Duplication failed', err instanceof Error ? err.message : 'Unable to duplicate template.')
     } finally {
@@ -155,7 +163,8 @@ export function TemplatesPage() {
         description: `Set "${tpl.name}" as the institutional default certificate template`,
       })
       toast.success('Default template updated', `"${tpl.name}" is now the default template.`)
-      await loadData()
+      invalidateCache('templates:')
+      await loadData(true)
     } catch (err) {
       toast.error('Update failed', err instanceof Error ? err.message : 'Unable to update default template.')
     }
@@ -180,8 +189,9 @@ export function TemplatesPage() {
       })
 
       toast.success('Template deleted', `"${deleteTarget.name}" was permanently removed.`)
+      invalidateCache('templates:')
       setDeleteTarget(null)
-      await loadData()
+      await loadData(true)
     } catch (err) {
       toast.error('Delete failed', err instanceof Error ? err.message : 'Unable to delete template.')
     } finally {
